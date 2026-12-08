@@ -30,7 +30,7 @@
       # Das fertige Modul für Home Manager
       homeManagerModules.default = { config, lib, pkgs, ... }:
         let
-          cfg = config.services.ha-tui;
+          cfg = config.services.ha-client;
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         in
         {
