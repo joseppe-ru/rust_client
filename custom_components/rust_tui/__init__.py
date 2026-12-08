@@ -9,7 +9,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from .const import DOMAIN, HEARTBEAT_EVENT, STATUS_EVENT, HEARTBEAT_TIMEOUT_SECONDS
 
-PLATFORMS = ["button", "sensor", "binary_sensor", "switch"]
+PLATFORMS = ["button", "sensor", "binary_sensor"]
 
 _LOGGER = logging.getLogger(__name__)
 

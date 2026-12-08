@@ -12,12 +12,12 @@
     in
     {
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
-        pname = "ha-tui";
-        version = "0.1.0";
-        src = ./ha_tui;
+        pname = "ha_client";
+        version = "0.4.0";
+        src = ./ha_client;
 
         cargoLock = {
-          lockFile = ./ha_tui/Cargo.lock;
+          lockFile = ./ha_client/Cargo.lock;
         };
 	nativeBuildInputs = [ pkgs.pkg-config ];
 	buildInputs = [ pkgs.openssl ];
@@ -34,20 +34,21 @@
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         in
         {
-          options.services.ha-tui.enable = lib.mkEnableOption "Home Assistant Rust TUI & Daemon";
+          options.services.ha-client.enable = lib.mkEnableOption "Home Assistant Rust TUI & Daemon";
 
           config = lib.mkIf cfg.enable {
             # Macht 'ha-tui' im PATH verfügbar
             home.packages = [ pkg ];
 
             # Erstellt und startet den User-Service automatisch
-            systemd.user.services.rust_client = {
+            systemd.user.services.ha-client = {
               Unit = {
                 Description = "Home Assistant Rust Client Daemon";
                 After = [ "network-online.target" ];
               };
               Service = {
                 ExecStart = "${pkg}/bin/daemon";
+                EnvironmentFile = "-/etc/ha-client/ha-client.env";
                 Restart = "on-failure";
                 RestartSec = "5s";
               };

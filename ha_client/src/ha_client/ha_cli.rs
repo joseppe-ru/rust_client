@@ -3,17 +3,16 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::fs::File;
-// use std::io::{Read, Write};
 use tokio::io::AsyncReadExt;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::env;
 
-use crate::models::{CliMsg, Dashboard, HaCliMsg, HaCliMsg::DATA, UserMsg};
+use crate::models::{CliMsg, Dashboard, HaCliMsg, UserMsg};
 use crate::ha_client::listener::HaListener;
 
 use tokio::sync::mpsc::{Receiver, Sender};
-use log::{info, warn, error, debug};
+use log::{info, warn, error};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct HaEntity {
@@ -27,7 +26,6 @@ pub struct HaEntity {
     pub(crate) context: Value,
 }
 
-// entity_id  state  attributes {friendly_name  supported_features}  last_changed  last_reported  last_updated  context {id parent_id user_id}
 #[derive(Deserialize, Debug, Clone)]
 pub struct Context {
     nods: String,
@@ -39,78 +37,49 @@ pub struct HAClient {
     client: reqwest::Client,
     running: bool,
     start_time: std::time::Instant,
+    script_child: Option<Child>,
 }
 
 impl HAClient {
     pub fn new(
-        from_tui: Receiver<UserMsg>, 
+        from_tui: Receiver<UserMsg>,
         to_tui: Sender<HaCliMsg>,
         start_time: std::time::Instant,
     ) -> Self {
         HAClient {
-            from_tui, 
+            from_tui,
             to_tui,
             client: Self::init_client(),
             running: true,
             start_time,
+            script_child: None,
         }
     }
 
     pub async fn run(&mut self) -> Result<(), &'static str> {
         info!("Welcome to the HA-Client daemon");
 
-        // -----
-        // INITIALIZING
-        // -----
-
-        // Listener für HA-Integration
         let mut ha_listener = HaListener::new(8080).await;
-
-        // Tick für heartbeat
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
 
-        // self.print_debug_info("starting Main-Loop");
         while self.running {
             tokio::select! {
                 Some(msg) = self.from_tui.recv() => {
-                    // Updating Entity List and send it
-                    //
-                    // send command
-                    // receiving some Data
                     self.handle_incoming(msg).await;
                 }
 
-                i = interval.tick() => {
+                _ = interval.tick() => {
                     self.heartbeat().await;
                 }
 
-                // Some(ha_event) = listener.recv_event() => {
-                //     self.handle_incoming_ha_event(ha_event);
-                // }
-                //
                 Some(event) = ha_listener.receiver.recv() => {
                     self.handle_ha_event(event).await;
                 }
-
-                // Ok((mut stream, _)) = self.listener.accept() => {
-                //
-                //     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                //     // tokio::spawn(async move {
-                //     //    self.handle_tui_connection(stream).await;
-                //     // });
-                //     stream.try_write(b"hello");
-                //     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                // }
-
-                //TODO:
-                // fetch updates from website on a regular basis maybe? like A Watchdog for the connection or something
-                // Some(alive) = self.heartbeat() => {}
             }
         }
 
         Ok(())
     }
-
 
     fn ha_base_url() -> String {
         env::var("HA_URL")
@@ -151,13 +120,22 @@ impl HAClient {
     }
 
     async fn handle_ha_event(&mut self, event: HaEvent) {
-        // self.print_debug_info("Neues Event von HA-Integration");
-        info!("HA-Event");
-        // match event.event {
-        //     String::from("button") => {}
-        //     String::from("switch") => {}
-        // }initiate_shutdown
-        self.initiate_shutdown().await;
+        info!("HA-Event received: event='{}' entity_id='{}'", event.event, event.entity_id);
+        match event.event.as_str() {
+            "shutdown" => {
+                warn!("Shutdown event received from Home Assistant");
+                self.initiate_shutdown().await;
+            }
+            "script_on" => {
+                self.start_configured_script();
+            }
+            "script_off" => {
+                self.stop_configured_script();
+            }
+            other => {
+                warn!("Unknown HA event '{}', ignoring", other);
+            }
+        }
     }
 
     fn init_client() -> reqwest::Client {
@@ -180,31 +158,19 @@ impl HAClient {
             .unwrap()
     }
 
-    async fn get_entities(&mut self)->HaCliMsg{
-
-        let ha_url = format!("{}/api/states", Self::ha_base_url().trim_end_matches('/'));
+    async fn get_entities(&mut self) -> HaCliMsg {
+        let ha_url = format!("{}/api/states", Self::ha_base_url());
         info!("Testing connection to HA at {}...", ha_url);
         let response = self.client.get(ha_url).send().await.unwrap();
 
-        // TODO:
-        // Header auf Fehlercode analysieren
-
-        // convert body in a Rust structured Format
         let body: Vec<HaEntity> = response.json::<Vec<HaEntity>>().await.unwrap();
-
-        // Filter for entitys (im interested in all switches and lights)
-
-        // body.iter().for_each(|entity| println!("{:?}", entity.context.clone()));
         info!("Fetched HA-Entitys");
 
-        HaCliMsg::DATA {
-            0: CliMsg {
-                entitys: body.iter().map(|hae| hae.entity_id.clone()).collect(),
-                debug_data: "Sending Entitys...".to_string(),
-                dashboard: Dashboard::Dashboard_SciFi,
-            },
-        }
-
+        HaCliMsg::DATA(CliMsg {
+            entitys: body.iter().map(|hae| hae.entity_id.clone()).collect(),
+            debug_data: "Sending Entitys...".to_string(),
+            dashboard: Dashboard::Dashboard_SciFi,
+        })
     }
 
     async fn handle_incoming(&mut self, msg: UserMsg) {
@@ -216,8 +182,11 @@ impl HAClient {
             }
             UserMsg::RESET => {
                 let entities = self.get_entities().await;
-                self.to_tui.try_send(entities).unwrap();},
-            _ => {warn!("Komischer UserMsg-Typ");},
+                let _ = self.to_tui.try_send(entities);
+            }
+            _ => {
+                warn!("Komischer UserMsg-Typ");
+            }
         }
     }
 
@@ -232,16 +201,13 @@ impl HAClient {
     fn send_debug(&mut self, t: &str, s: &str) {
         match self.to_tui.try_send(HaCliMsg::DEBUG(format!(
             "{:?}-[{}]: {}",
-            self.start_time.elapsed().as_millis(),t,s))) {
-            Ok(_) => {
-                info!("");
-            }
-            Err(_) => {
-                warn!("MPC: communication failure, Queue full?");
-            }
+            self.start_time.elapsed().as_millis(),
+            t,
+            s
+        ))) {
+            Ok(_) => info!(""),
+            Err(_) => warn!("MPC: communication failure, Queue full?"),
         };
-
-        //senden
     }
 
     fn stop(&mut self) {
@@ -261,52 +227,171 @@ impl HAClient {
         .await;
     }
 
+    fn configured_script_start() -> Option<String> {
+        env::var("HA_SCRIPT_START")
+            .ok()
+            .or_else(|| env::var("HA_SCRIPT_PATH").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn configured_script_stop() -> Option<String> {
+        env::var("HA_SCRIPT_STOP")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn start_configured_script(&mut self) {
+        // If a previous child already exited, clear it.
+        if let Some(child) = self.script_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    info!("Previous script already exited with status: {}", status);
+                    self.script_child = None;
+                }
+                Ok(None) => {
+                    warn!("Script start requested, but script is already running");
+                    return;
+                }
+                Err(e) => {
+                    warn!("Could not check previous script status: {}", e);
+                    self.script_child = None;
+                }
+            }
+        }
+
+        let Some(script_path) = Self::configured_script_start() else {
+            warn!("No HA_SCRIPT_START/HA_SCRIPT_PATH configured; ignoring script_on event");
+            return;
+        };
+
+        match Command::new("sh")
+            .arg("-lc")
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                info!("Started script command '{}' (pid={})", script_path, child.id());
+                self.script_child = Some(child);
+            }
+            Err(e) => {
+                error!("Failed to start script command '{}': {}", script_path, e);
+            }
+        }
+    }
+
+    fn stop_configured_script(&mut self) {
+        // Prefer explicit stop command if configured.
+        if let Some(stop_cmd) = Self::configured_script_stop() {
+            info!("Running configured stop command: {}", stop_cmd);
+            match Command::new("sh")
+                .arg("-lc")
+                .arg(&stop_cmd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    info!("Stop command finished successfully");
+                }
+                Ok(status) => {
+                    warn!("Stop command exited with status: {}", status);
+                }
+                Err(e) => {
+                    error!("Failed to execute stop command '{}': {}", stop_cmd, e);
+                }
+            }
+            // Clear tracked child if it has exited.
+            if let Some(child) = self.script_child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.script_child = None;
+                }
+            }
+            return;
+        }
+
+        let Some(child) = self.script_child.as_mut() else {
+            warn!("Script stop requested, but no running script process is tracked (set HA_SCRIPT_STOP for custom stop logic)");
+            return;
+        };
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                info!("Script already exited with status: {}", status);
+                self.script_child = None;
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("Could not check script status before stopping: {}", e);
+            }
+        }
+
+        let pid = child.id();
+        info!("Stopping script process (pid={}) via SIGTERM", pid);
+        let kill_result = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
+
+        match kill_result {
+            Ok(status) if status.success() => {
+                // Reap process to avoid zombie.
+                match child.wait() {
+                    Ok(exit) => info!("Script stopped (pid={}), exit status: {}", pid, exit),
+                    Err(e) => warn!("Script signaled but wait() failed (pid={}): {}", pid, e),
+                }
+                self.script_child = None;
+            }
+            Ok(status) => {
+                warn!("Failed to send SIGTERM to script pid {} (kill exit status: {})", pid, status);
+            }
+            Err(e) => {
+                warn!("Failed to execute kill command for pid {}: {}", pid, e);
+            }
+        }
+    }
+
     async fn initiate_shutdown(&mut self) {
-        // self.print_debug_info("SHUTDOWN eingeleitet");
         warn!("SHUTDOWN eingeleitet");
 
         let client = self.client.clone();
         let ha_url = Self::ha_base_url();
 
-        // let tx = self.to_tui.clone();
         tokio::spawn(async move {
-
-
             let mouse_movement = async {
                 match File::open("/dev/input/mice").await {
                     Ok(mut file) => {
-                        let mut buf = [0u8; 3];                         
-                        // loop {
-                        // if file.read_exact(&mut buf).await.is_ok() {
-                        //     return; // Maus wurde bewegt
-                        // }
-                        // }
-                       let _ = file.read_exact(&mut buf).await;
+                        let mut buf = [0u8; 3];
+                        let _ = file.read_exact(&mut buf).await;
                     }
-                    Err(e) => {
-                        // tx.try_send(HaCliMsg::DEBUG("Berechtigunsproblem".into()));
-                        // self.print_debug_error("Berechtigungs Probleme");gugu
+                    Err(_) => {
                         error!("Berechtigungsproblem beim Shutdown");
                         std::future::pending::<()>().await;
                     }
                 }
             };
-        let timeout = tokio::time::sleep(Duration::from_secs(10));
-        tokio::pin!(timeout);
+
+            let timeout = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(timeout);
 
             tokio::select! {
                 _ = timeout => {
-                    // tx.try_send(HaCliMsg::DEBUG("SHUTDOWN NOW".into()));
                     info!("Shutdown Now");
                     // explicit offline before actual poweroff
-                    let url = format!("{}/api/events/rust_tui_status", ha_url.trim_end_matches('/'));
+                    let url = format!("{}/api/events/rust_tui_status", ha_url);
                     let payload = serde_json::json!({
                         "source": "ha_client_daemon",
                         "status": "offline",
                         "reason": "poweroff"
                     });
                     let _ = client.post(&url).json(&payload).send().await;
-                    
+
                     let result = Command::new("systemctl")
                         .arg("poweroff")
                         .spawn();
@@ -314,14 +399,11 @@ impl HAClient {
                         error!("Konnte Shutdown nicht ausführen: {}", e);
                     }
                 }
-                
+
                 _ = mouse_movement => {
-                    // tx.try_send(HaCliMsg::DEBUG("SHUTDOWN abgebrochen".into()));
                     info!("Shutdown Abgebrochen");
                 }
             }
         });
     }
 }
-
-

@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.0 - 2026-12-08
+
+### Added
+- **Freie Script-Events (HA -> Daemon):** Neue Buttons/Events `script_on` und `script_off` zum Starten/Stoppen eines lokal konfigurierten Scripts/Kommandos.
+- **Script-Konfiguration per Env:** `HA_SCRIPT_START` (Start), `HA_SCRIPT_STOP` (Stop, optional aber empfohlen), Fallback `HA_SCRIPT_PATH` für Start.
+
+### Changed
+- **Home Assistant Integration:** Mute-Button/-Switch entfernt. Shutdown-Button bleibt erhalten (gleiche `unique_id`).
+- **Shutdown-Sicherheit:** Daemon löst Shutdown nur noch bei explizitem Event `shutdown` aus (Event-Matching statt implizitem Verhalten).
+- **Daemon-Logs/Diagnostik:** TUI/Daemon-Logtexte korrigiert; HA-Request-Fehler werden mit URL/Status/Body geloggt (hilft bei 401-Debugging).
+
 ## v0.3.0 - 2026-12-08
 
 ### Added
