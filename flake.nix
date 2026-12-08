@@ -13,7 +13,7 @@
     {
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "ha_client";
-        version = "0.4.0";
+        version = "1.0.0";
         src = ./ha_client;
 
         cargoLock = {
@@ -21,6 +21,7 @@
         };
 	nativeBuildInputs = [ pkgs.pkg-config ];
 	buildInputs = [ pkgs.openssl ];
+        buildType = "release";
 
         postInstall = ''
           mv $out/bin/tui $out/bin/ha-tui

@@ -1,21 +1,20 @@
 use tokio::io::AsyncWriteExt;
-use crate::models::SocketMessage;
-use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::net::UnixStream;
+use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::models::{CliMsg, Dashboard, HaCliMsg, HaCliMsg::DATA, UserMsg};
+use crate::models::{HaCliMsg, SocketMessage, UserMsg};
 
 pub struct InterCom {
     running: bool,
-    tui_rx: Receiver<UserMsg>, 
+    tui_rx: Receiver<UserMsg>,
     tui_tx: Sender<HaCliMsg>,
-    sock: Option<UnixStream>, // Nur noch ein Stream statt zwei Halves
+    sock: Option<UnixStream>,
     start_time: std::time::Instant,
 }
 
 impl InterCom {
     pub fn new(
-        tui_rx: Receiver<UserMsg>, 
+        tui_rx: Receiver<UserMsg>,
         tui_tx: Sender<HaCliMsg>,
         start_time: std::time::Instant,
     ) -> Self {
@@ -29,101 +28,100 @@ impl InterCom {
     }
 
     pub async fn run(&mut self) {
-        let mut buffer = [0u8; 1024];
-        // Ein Ticker, der alle 1 Sekunde anschlägt, um Reconnects zu versuchen
+        let mut read_buf = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
         let mut reconnect_timer = tokio::time::interval(tokio::time::Duration::from_secs(1));
 
-        self.print_debug_info("Intercom aktiv");
+        self.print_debug_info("Intercom aktiv. Suche Daemon-Socket...");
 
         while self.running {
             tokio::select! {
-                // 1. Nachrichten von der TUI empfangen
                 Some(msg) = self.tui_rx.recv() => {
-                    self.print_debug_info("neues Senden");
-                    let mut erno :String ="---".to_string();
                     if let Some(sock) = &mut self.sock {
-                        // Beispiel: Nachricht an Socket senden
-                        // if let Err(e) = sock.write_all(b"Daten").await {
-                        //     println!("Socket Schreibfehler: {:?}", e);
-                        //     self.sock = None; // Bei Fehler Verbindung trennen
-                        // }
-                        let sock_msg = SocketMessage::UserAction(msg.clone());
-
-                        let data = postcard::to_allocvec(&sock_msg).unwrap();
-
-                        erno=format!("{}", data.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" "));
-
-                        sock.write_all(&data).await;
-
-                    }
-                        else {
-                        self.print_debug_info("Socket not connected");
+                        let sock_msg = SocketMessage::UserAction(msg);
+                        match postcard::to_allocvec(&sock_msg) {
+                            Ok(payload) => {
+                                let len = (payload.len() as u32).to_le_bytes();
+                                if let Err(e) = sock.write_all(&len).await {
+                                    self.print_debug_error(&format!("Socket Schreibfehler (len): {e}"));
+                                    self.sock = None;
+                                    pending.clear();
+                                } else if let Err(e) = sock.write_all(&payload).await {
+                                    self.print_debug_error(&format!("Socket Schreibfehler (payload): {e}"));
+                                    self.sock = None;
+                                    pending.clear();
+                                }
+                            }
+                            Err(e) => {
+                                self.print_debug_error(&format!("Serialisierung fehlgeschlagen: {e}"));
+                            }
                         }
-                    self.print_debug_info(&erno);
-
+                    } else {
+                        self.print_debug_error("Keine Verbindung zum Daemon (Socket nicht verbunden)");
+                    }
                 }
 
                 read_ready_result = async {
                     if let Some(sock) = &self.sock {
-                        sock.readable().await // Wartet auf das "Readable" Event
+                        sock.readable().await
                     } else {
-                        std::future::pending().await // Blockiert hier, wenn kein Socket existiert
+                        std::future::pending().await
                     }
                 } => {
+                    let mut disconnected = false;
+                    let mut read_err: Option<String> = None;
+
                     if read_ready_result.is_ok() {
                         if let Some(sock) = &self.sock {
-                            // try_read blockiert nicht, sondern wirft WouldBlock, wenn nichts da ist
-                            match sock.try_read(&mut buffer) {
-                                Ok(0) => {
-                                    self.print_debug_info("Socket disconnected");
-                                    self.sock = None;
-                                }
-                                Ok(n) => {
-                            
-                                    self.print_debug_info(&format!("Gelesen: {} bytes", n));
-                                    self.print_debug_info(&format!("{}", buffer.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ")));
-
-                                        // take_from_bytes gibt uns die Nbufferachricht UND den Rest des Slices zurück!
-                                        match postcard::take_from_bytes::<SocketMessage>(&buffer) {
-                                            Ok((msg, remaining_bytes)) => {
-
-                                                match msg {
-                                                    SocketMessage::HaData(data)=>{self.tui_tx.try_send(data);},
-                                                    SocketMessage::UserAction(_str) => {self.print_debug_info("wrong SocketMessage type");}
-                                                }
-                                            }
-                                            Err(e) => {self.print_debug_info(&e.to_string())}
-                                        }
-
-                                }
-                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    // False positive: Das Event wurde ausgelöst, aber es gibt (noch) keine Daten.
-                                    // Wir machen im loop weiter, bis readable() wieder anschlägt.
-                                    continue; 
-                                }
-                                Err(e) => {
-                                    self.print_debug_info(&format!("Socket Lesefehler: {:?}", e));
-                                    self.sock = None;
+                            loop {
+                                match sock.try_read(&mut read_buf) {
+                                    Ok(0) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        pending.extend_from_slice(&read_buf[..n]);
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        read_err = Some(e.to_string());
+                                        break;
+                                    }
                                 }
                             }
                         }
                     } else {
-                                    self.print_debug_info("Fehler beim Warten auf readable()");
-                        println!("Fehler beim Warten auf readable()");
+                        read_err = Some("readable() wait failed".to_string());
+                    }
+
+                    if disconnected {
+                        self.print_debug_info("Socket getrennt (Daemon beendet?)");
                         self.sock = None;
+                        pending.clear();
+                    } else if let Some(e) = read_err {
+                        self.print_debug_error(&format!("Socket Lesefehler: {e}"));
+                        self.sock = None;
+                        pending.clear();
+                    } else if !pending.is_empty() {
+                        let mut decode_errors: Vec<String> = Vec::new();
+                        drain_frames(&mut pending, &self.tui_tx, &mut decode_errors);
+                        for err in decode_errors {
+                            self.print_debug_error(&err);
+                        }
                     }
                 }
 
-                // 3. Reconnect-Logik (blockiert die anderen Branches nicht)
                 _ = reconnect_timer.tick(), if self.sock.is_none() => {
-                                    self.print_debug_info("Versuche zu verbinden...");
                     match UnixStream::connect("/tmp/rust_client.sock").await {
                         Ok(stream) => {
-                                    self.print_debug_info("Erfolgreich verbunden!");
                             self.sock = Some(stream);
+                            pending.clear();
+                            self.print_debug_info("Mit Daemon verbunden (/tmp/rust_client.sock)");
                         }
-                        Err(_) => {
-                                    self.print_debug_info("Verbindung fehlgeschlagen, versuche es später erneut.");
+                        Err(e) => {
+                            self.print_debug_error(&format!("Keine Verbindung zum Daemon: {e}"));
                         }
                     }
                 }
@@ -140,19 +138,44 @@ impl InterCom {
     }
 
     fn print_debug(&mut self, t: &str, s: &str) {
-        match self.tui_tx.try_send(HaCliMsg::DEBUG(format!(
-            "{:?}-[{}]: {}",
-            self.start_time.elapsed().as_millis(),t,s))) {
-            Ok(_) => {
-                println!("");
-            }
-            Err(_) => {
-                println!("MPC: communication failure, Queue full?");
-            }
-        };
-
-        //senden
+        let _ = self.tui_tx.try_send(HaCliMsg::DEBUG(format!(
+            "{:>6}ms [{}-TUI] {}",
+            self.start_time.elapsed().as_millis(),
+            t,
+            s
+        )));
     }
 }
 
+fn drain_frames(pending: &mut Vec<u8>, tx: &Sender<HaCliMsg>, errors: &mut Vec<String>) {
+    loop {
+        if pending.len() < 4 {
+            return;
+        }
+        let len = u32::from_le_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+        if len == 0 || len > 16 * 1024 * 1024 {
+            errors.push(format!("Ungültige Frame-Länge ({} bytes) – Puffer verworfen", len));
+            pending.clear();
+            return;
+        }
+        if pending.len() < 4 + len {
+            return; // wait for more data
+        }
 
+        let payload: Vec<u8> = pending[4..4 + len].to_vec();
+        pending.drain(0..4 + len);
+
+        match postcard::from_bytes::<SocketMessage>(&payload) {
+            Ok(SocketMessage::HaData(data)) => {
+                let _ = tx.try_send(data);
+            }
+            Ok(SocketMessage::UserAction(_)) => {
+                errors.push("Unerwarteter UserAction-Frame vom Daemon empfangen".to_string());
+            }
+            Err(e) => {
+                errors.push(format!("Decode-Fehler (frame {} bytes): {e}", len));
+                // continue; maybe next frame is still valid
+            }
+        }
+    }
+}

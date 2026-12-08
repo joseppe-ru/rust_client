@@ -7,8 +7,10 @@ use tokio::io::AsyncReadExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::env;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
-use crate::models::{CliMsg, Dashboard, HaCliMsg, UserMsg};
+use crate::models::{CliMsg, Dashboard, EntityInfo, HaCliMsg, UserMsg};
 use crate::ha_client::listener::HaListener;
 
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -58,6 +60,7 @@ impl HAClient {
 
     pub async fn run(&mut self) -> Result<(), &'static str> {
         info!("Welcome to the HA-Client daemon");
+        self.send_debug_to_tui("INFO", "Daemon started. Waiting for TUI commands / HA events...");
 
         let mut ha_listener = HaListener::new(8080).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -95,7 +98,7 @@ impl HAClient {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    info!("Sent HA event '{}' (status {})", event_type, status);
+                    // info!("Sent HA event '{}' (status {})", event_type, status);
                 } else {
                     let body = resp.text().await.unwrap_or_default();
                     warn!("HA event '{}' failed with status: {} (url: {}, body: {})", event_type, status, url, body);
@@ -121,19 +124,24 @@ impl HAClient {
 
     async fn handle_ha_event(&mut self, event: HaEvent) {
         info!("HA-Event received: event='{}' entity_id='{}'", event.event, event.entity_id);
+        self.send_debug_to_tui("INFO", &format!("HA event received: {} ({})", event.event, event.entity_id));
         match event.event.as_str() {
             "shutdown" => {
                 warn!("Shutdown event received from Home Assistant");
+                self.send_debug_to_tui("WARN", "Shutdown event accepted (starting shutdown flow)");
                 self.initiate_shutdown().await;
             }
             "script_on" => {
+                self.send_debug_to_tui("INFO", "script_on event received");
                 self.start_configured_script();
             }
             "script_off" => {
+                self.send_debug_to_tui("INFO", "script_off event received");
                 self.stop_configured_script();
             }
             other => {
                 warn!("Unknown HA event '{}', ignoring", other);
+                self.send_debug_to_tui("WARN", &format!("Unknown HA event ignored: {}", other));
             }
         }
     }
@@ -161,31 +169,191 @@ impl HAClient {
     async fn get_entities(&mut self) -> HaCliMsg {
         let ha_url = format!("{}/api/states", Self::ha_base_url());
         info!("Testing connection to HA at {}...", ha_url);
-        let response = self.client.get(ha_url).send().await.unwrap();
+        self.send_debug_to_tui("INFO", "Requesting HA states...");
+        match self.client.get(&ha_url).send().await {
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    let body = response.text().await.unwrap_or_default();
+                    warn!("Failed to fetch HA states: {} {}", status, body);
+                    self.send_debug_to_tui("ERROR", &format!("States request failed: {}", status));
+                    return HaCliMsg::DEBUG(format!(
+                        "{:>6}ms [ERROR-DAEMON] Failed to fetch entities: {}",
+                        self.start_time.elapsed().as_millis(),
+                        status
+                    ));
+                }
+                match response.json::<Vec<HaEntity>>().await {
+                    Ok(body) => {
+                        info!("Fetched HA-Entitys ({})", body.len());
+                        self.send_debug_to_tui("INFO", &format!("Fetched {} entities", body.len()));
+                        HaCliMsg::DATA(CliMsg {
+                            entitys: body.iter().map(|hae| hae.entity_id.clone()).collect(),
+                            debug_data: format!("{} Entities geladen", body.len()),
+                            dashboard: Dashboard::Dashboard_SciFi,
+                        })
+                    }
+                    Err(e) => {
+                        error!("Failed to parse HA states response: {}", e);
+                        self.send_debug_to_tui("ERROR", &format!("Parse states failed: {}", e));
+                        HaCliMsg::DEBUG(format!(
+                            "{:>6}ms [ERROR-DAEMON] Failed to parse entities: {}",
+                            self.start_time.elapsed().as_millis(),
+                            e
+                        ))
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Failed to request HA states: {}", e);
+                self.send_debug_to_tui("ERROR", &format!("States request failed: {}", e));
+                HaCliMsg::DEBUG(format!(
+                    "{:>6}ms [ERROR-DAEMON] Failed to fetch entities: {}",
+                    self.start_time.elapsed().as_millis(),
+                    e
+                ))
+            }
+        }
+    }
 
-        let body: Vec<HaEntity> = response.json::<Vec<HaEntity>>().await.unwrap();
-        info!("Fetched HA-Entitys");
+    async fn fetch_and_send_entity(&mut self, entity_id: &str) {
+        let url = format!("{}/api/states/{}", Self::ha_base_url(), entity_id);
+        match self.client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    self.send_debug_to_tui("ERROR", &format!("Get {} failed: {} {}", entity_id, status, body));
+                    return;
+                }
+                match resp.json::<HaEntity>().await {
+                    Ok(entity) => {
+                        let friendly_name = entity
+                            .attributes
+                            .get("friendly_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let info = EntityInfo {
+                            entity_id: entity.entity_id,
+                            state: entity.state,
+                            friendly_name,
+                        };
+                        let _ = self.to_tui.try_send(HaCliMsg::ENTITY(info));
+                    }
+                    Err(e) => {
+                        self.send_debug_to_tui("ERROR", &format!("Parse entity {} failed: {}", entity_id, e));
+                    }
+                }
+            }
+            Err(e) => {
+                self.send_debug_to_tui("ERROR", &format!("Get {} failed: {}", entity_id, e));
+            }
+        }
+    }
 
-        HaCliMsg::DATA(CliMsg {
-            entitys: body.iter().map(|hae| hae.entity_id.clone()).collect(),
-            debug_data: "Sending Entitys...".to_string(),
-            dashboard: Dashboard::Dashboard_SciFi,
-        })
+    async fn toggle_entity(&mut self, entity_id: &str) {
+        let domain = entity_id.split('.').next().unwrap_or("");
+        let service = match domain {
+            "light" | "switch" | "input_boolean" | "automation" | "script" | "fan" => "toggle",
+            "button" | "input_button" => "press",
+            "cover" => "toggle",
+            "media_player" => "toggle",
+            "lock" => "lock", // simple default; could be smarter later
+            _ => {
+                self.send_debug_to_tui("WARN", &format!("No toggle action mapped for domain '{}'", domain));
+                return;
+            }
+        };
+
+        let url = format!("{}/api/services/{}/{}", Self::ha_base_url(), domain, service);
+        let payload = serde_json::json!({ "entity_id": entity_id });
+        self.send_debug_to_tui("INFO", &format!("Calling {}.{} for {}", domain, service, entity_id));
+
+        match self.client.post(&url).json(&payload).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    self.send_debug_to_tui("INFO", &format!("OK: {}.{} {}", domain, service, entity_id));
+                    // refresh entity state after action
+                    self.fetch_and_send_entity(entity_id).await;
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    self.send_debug_to_tui("ERROR", &format!("Service call failed {}: {} {}", status, entity_id, body));
+                }
+            }
+            Err(e) => {
+                self.send_debug_to_tui("ERROR", &format!("Service call error for {}: {}", entity_id, e));
+            }
+        }
     }
 
     async fn handle_incoming(&mut self, msg: UserMsg) {
         info!("from tui over socket received something");
+        self.send_debug_to_tui("INFO", &format!("TUI command received: {:?}", msg_name(&msg)));
         match msg {
             UserMsg::TERMINATE => {
+                self.send_debug_to_tui("WARN", "Terminate requested by TUI");
                 self.send_offline_status().await;
                 self.stop();
             }
             UserMsg::RESET => {
+                self.send_debug_to_tui("INFO", "Fetching entities from Home Assistant...");
                 let entities = self.get_entities().await;
                 let _ = self.to_tui.try_send(entities);
+                self.send_debug_to_tui("INFO", "Entity list sent to TUI");
+            }
+            UserMsg::RESTART_DAEMON => {
+                self.send_debug_to_tui("WARN", "Restart requested by TUI");
+                self.restart_self().await;
+            }
+            UserMsg::GET_ENTITY(entity_id) => {
+                self.fetch_and_send_entity(&entity_id).await;
+            }
+            UserMsg::TOGGLE_ENTITY(entity_id) => {
+                self.toggle_entity(&entity_id).await;
             }
             _ => {
                 warn!("Komischer UserMsg-Typ");
+                self.send_debug_to_tui("WARN", "Unknown/unused TUI command received");
+            }
+        }
+    }
+
+    async fn restart_self(&mut self) {
+        warn!("Restart requested by TUI");
+        self.send_offline_status().await;
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                error!("Restart failed: could not resolve current executable: {}", e);
+                self.send_debug_error("Restart fehlgeschlagen: current_exe() nicht verfügbar");
+                return;
+            }
+        };
+
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        info!("Restarting daemon via exec: {:?} {:?}", exe, args);
+
+        #[cfg(unix)]
+        {
+            let err = Command::new(&exe).args(&args).exec();
+            error!("Restart exec failed: {}", err);
+            self.send_debug_error(&format!("Restart fehlgeschlagen: {}", err));
+        }
+
+        #[cfg(not(unix))]
+        {
+            match Command::new(&exe).args(&args).spawn() {
+                Ok(_) => {
+                    info!("Spawned replacement daemon process, exiting current process");
+                    self.stop();
+                }
+                Err(e) => {
+                    error!("Restart spawn failed: {}", e);
+                    self.send_debug_error(&format!("Restart fehlgeschlagen: {}", e));
+                }
             }
         }
     }
@@ -198,16 +366,23 @@ impl HAClient {
         self.send_debug("INFO", msg);
     }
 
-    fn send_debug(&mut self, t: &str, s: &str) {
-        match self.to_tui.try_send(HaCliMsg::DEBUG(format!(
-            "{:?}-[{}]: {}",
+    fn send_debug_to_tui(&self, level: &str, msg: &str) {
+        let line = format!(
+            "{:>6}ms [{}-DAEMON] {}",
             self.start_time.elapsed().as_millis(),
-            t,
-            s
-        ))) {
-            Ok(_) => info!(""),
-            Err(_) => warn!("MPC: communication failure, Queue full?"),
-        };
+            level,
+            msg
+        );
+        let _ = self.to_tui.try_send(HaCliMsg::DEBUG(line));
+    }
+
+    fn send_debug(&mut self, t: &str, s: &str) {
+        self.send_debug_to_tui(t, s);
+        match t {
+            "ERROR" => error!("{}", s),
+            "WARN" => warn!("{}", s),
+            _ => info!("{}", s),
+        }
     }
 
     fn stop(&mut self) {
@@ -263,6 +438,7 @@ impl HAClient {
 
         let Some(script_path) = Self::configured_script_start() else {
             warn!("No HA_SCRIPT_START/HA_SCRIPT_PATH configured; ignoring script_on event");
+            self.send_debug_to_tui("WARN", "script_on ignored: HA_SCRIPT_START/HA_SCRIPT_PATH not set");
             return;
         };
 
@@ -276,10 +452,12 @@ impl HAClient {
         {
             Ok(child) => {
                 info!("Started script command '{}' (pid={})", script_path, child.id());
+                self.send_debug_to_tui("INFO", &format!("Script started (pid={}): {}", child.id(), script_path));
                 self.script_child = Some(child);
             }
             Err(e) => {
                 error!("Failed to start script command '{}': {}", script_path, e);
+                self.send_debug_to_tui("ERROR", &format!("Failed to start script: {}", e));
             }
         }
     }
@@ -298,12 +476,15 @@ impl HAClient {
             {
                 Ok(status) if status.success() => {
                     info!("Stop command finished successfully");
+                    self.send_debug_to_tui("INFO", "Stop command finished successfully");
                 }
                 Ok(status) => {
                     warn!("Stop command exited with status: {}", status);
+                    self.send_debug_to_tui("WARN", &format!("Stop command exited with status: {}", status));
                 }
                 Err(e) => {
                     error!("Failed to execute stop command '{}': {}", stop_cmd, e);
+                    self.send_debug_to_tui("ERROR", &format!("Failed to execute stop command: {}", e));
                 }
             }
             // Clear tracked child if it has exited.
@@ -317,6 +498,7 @@ impl HAClient {
 
         let Some(child) = self.script_child.as_mut() else {
             warn!("Script stop requested, but no running script process is tracked (set HA_SCRIPT_STOP for custom stop logic)");
+            self.send_debug_to_tui("WARN", "script_off ignored: no tracked process (configure HA_SCRIPT_STOP for custom stop)");
             return;
         };
 
@@ -343,16 +525,24 @@ impl HAClient {
             Ok(status) if status.success() => {
                 // Reap process to avoid zombie.
                 match child.wait() {
-                    Ok(exit) => info!("Script stopped (pid={}), exit status: {}", pid, exit),
-                    Err(e) => warn!("Script signaled but wait() failed (pid={}): {}", pid, e),
+                    Ok(exit) => {
+                        info!("Script stopped (pid={}), exit status: {}", pid, exit);
+                        self.send_debug_to_tui("INFO", &format!("Script stopped (pid={}), exit: {}", pid, exit));
+                    }
+                    Err(e) => {
+                        warn!("Script signaled but wait() failed (pid={}): {}", pid, e);
+                        self.send_debug_to_tui("WARN", &format!("Script signaled but wait() failed (pid={}): {}", pid, e));
+                    }
                 }
                 self.script_child = None;
             }
             Ok(status) => {
                 warn!("Failed to send SIGTERM to script pid {} (kill exit status: {})", pid, status);
+                self.send_debug_to_tui("WARN", &format!("Failed to SIGTERM script pid {}: {}", pid, status));
             }
             Err(e) => {
                 warn!("Failed to execute kill command for pid {}: {}", pid, e);
+                self.send_debug_to_tui("ERROR", &format!("Failed to execute kill for pid {}: {}", pid, e));
             }
         }
     }
@@ -405,5 +595,18 @@ impl HAClient {
                 }
             }
         });
+    }
+}
+
+fn msg_name(msg: &UserMsg) -> &'static str {
+    match msg {
+        UserMsg::READY => "READY",
+        UserMsg::RELOAD => "RELOAD",
+        UserMsg::TERMINATE => "TERMINATE",
+        UserMsg::RESET => "RESET",
+        UserMsg::DEBUG => "DEBUG",
+        UserMsg::RESTART_DAEMON => "RESTART_DAEMON",
+        UserMsg::GET_ENTITY(_) => "GET_ENTITY",
+        UserMsg::TOGGLE_ENTITY(_) => "TOGGLE_ENTITY",
     }
 }

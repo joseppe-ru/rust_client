@@ -6,11 +6,18 @@ pub enum SocketMessage {
     UserAction(UserMsg),
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct EntityInfo {
+    pub entity_id: String,
+    pub state: String,
+    pub friendly_name: String,
+}
 
 #[derive(Clone,Serialize, Deserialize)]
 pub enum HaCliMsg {
     DATA(CliMsg),
     DEBUG(String),
+    ENTITY(EntityInfo),
     PACEHOLDER,
 }
 
@@ -44,4 +51,7 @@ pub enum UserMsg {
     TERMINATE,
     RESET,
     DEBUG,
+    RESTART_DAEMON,
+    GET_ENTITY(String),
+    TOGGLE_ENTITY(String),
 }

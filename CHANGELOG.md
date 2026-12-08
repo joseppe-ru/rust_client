@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.0 - 2026-12-08
+
+### Added
+- **TUI-Upgrade (Ratatui):** Neues 3-Spalten-Layout mit Entity-Liste (links), Schnellübersicht/Detailbereich (Mitte) und Daemon/TUI-Log (rechts).
+- **Entity-Steuerung aus der TUI:** Auswahl einer Entity lädt Status (`GET_ENTITY`) und `Enter` sendet eine Aktion/Toggle (`TOGGLE_ENTITY`) über den Daemon an Home Assistant.
+- **TUI-Aktionsmenü:** Popup-Menü (`m`) für Reload, Daemon-Neustart, Daemon-Stop und TUI schließen.
+- **Bidirektionaler Socket-Request/Response-Flow erweitert:** Neue Nachrichten für Entity-Statusabfragen und Service-Aktionen.
+
+### Changed
+- **Unix-Socket-Protokoll robuster:** Länge-präfixiertes Framing + Puffer-Drain für große Nachrichten (fix für Decode-Fehler bei großen Entity-Listen).
+- **TUI-Logs lesbarer:** Neueste Logzeilen oben, kompakte/gekürzte Einträge, Rendering auf sichtbaren Bereich begrenzt.
+- **Nix/Release-Build:** `flake.nix` baut jetzt explizit als Release (`buildType = "release"`) und Versionen auf `1.0.0` angehoben.
+
+### Notes
+- Daemon und TUI müssen nach dem Protokoll-Update gemeinsam neu gebaut/gestartet werden.
+
 ## v0.4.0 - 2026-12-08
 
 ### Added
