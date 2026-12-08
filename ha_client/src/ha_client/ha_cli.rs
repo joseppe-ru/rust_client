@@ -57,7 +57,7 @@ impl HAClient {
     }
 
     pub async fn run(&mut self) -> Result<(), &'static str> {
-        info!("Welcome to the HA-Client TUI APP");
+        info!("Welcome to the HA-Client daemon");
 
         // -----
         // INITIALIZING
@@ -113,21 +113,27 @@ impl HAClient {
 
 
     fn ha_base_url() -> String {
-        env::var("HA_URL").unwrap_or_else(|_| "http://10.40.2.101:8123".to_string())
+        env::var("HA_URL")
+            .unwrap_or_else(|_| "http://10.40.2.101:8123".to_string())
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
     }
 
     async fn send_ha_event(&self, event_type: &str, payload: serde_json::Value) {
-        let url = format!("{}/api/events/{}", Self::ha_base_url().trim_end_matches('/'), event_type);
+        let url = format!("{}/api/events/{}", Self::ha_base_url(), event_type);
         match self.client.post(&url).json(&payload).send().await {
             Ok(resp) => {
-                if resp.status().is_success() {
-                    info!("Sent HA event '{}' (status {})", event_type, resp.status());
+                let status = resp.status();
+                if status.is_success() {
+                    info!("Sent HA event '{}' (status {})", event_type, status);
                 } else {
-                    warn!("HA event '{}' failed with status: {}", event_type, resp.status());
+                    let body = resp.text().await.unwrap_or_default();
+                    warn!("HA event '{}' failed with status: {} (url: {}, body: {})", event_type, status, url, body);
                 }
             }
             Err(e) => {
-                warn!("HA event '{}' request failed: {}", event_type, e);
+                warn!("HA event '{}' request failed: {} (url: {})", event_type, e, url);
             }
         }
     }
@@ -155,12 +161,15 @@ impl HAClient {
     }
 
     fn init_client() -> reqwest::Client {
-        let token = env::var("HA_TOKEN").unwrap_or_else(|_| {
-            panic!("HA_TOKEN environment variable not set. Set it with: export HA_TOKEN='your_token_here'");
-        });
+        let token = env::var("HA_TOKEN")
+            .unwrap_or_else(|_| {
+                panic!("HA_TOKEN environment variable not set. Set it with: export HA_TOKEN='your_token_here'");
+            })
+            .trim()
+            .to_string();
         let mut headers = HeaderMap::new();
         let auth_value: String = String::from("Bearer ") + &token;
-        headers.insert(AUTHORIZATION, auth_value.parse().unwrap());
+        headers.insert(AUTHORIZATION, auth_value.parse().expect("Invalid HA_TOKEN for Authorization header"));
         headers.insert(
             CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
@@ -173,8 +182,8 @@ impl HAClient {
 
     async fn get_entities(&mut self)->HaCliMsg{
 
-        let ha_url = "http://10.40.2.101:8123/api/states";
-        info!("Testing connection to HA...");
+        let ha_url = format!("{}/api/states", Self::ha_base_url().trim_end_matches('/'));
+        info!("Testing connection to HA at {}...", ha_url);
         let response = self.client.get(ha_url).send().await.unwrap();
 
         // TODO:

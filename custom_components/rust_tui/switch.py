@@ -14,7 +14,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Setzt die Schalter auf."""
-    config = hass.data[DOMAIN][entry.entry_id]
+    config = hass.data[DOMAIN][entry.entry_id]["config"]
     async_add_entities([RustTuiMuteSwitch(config[CONF_TUI_IP], config[CONF_TUI_PORT])])
 
 class RustTuiMuteSwitch(SwitchEntity):

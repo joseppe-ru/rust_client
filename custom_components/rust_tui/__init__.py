@@ -9,7 +9,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from .const import DOMAIN, HEARTBEAT_EVENT, STATUS_EVENT, HEARTBEAT_TIMEOUT_SECONDS
 
-PLATFORMS = ["button", "sensor", "switch"]
+PLATFORMS = ["button", "sensor", "binary_sensor", "switch"]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,24 +24,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "unsub_status": None,
         "unsub_watchdog": None,
         "last_online_sensor": None,
+        "online_sensor": None,
         "last_seen": None,
     }
     hass.data[DOMAIN][entry.entry_id] = runtime
 
     def _mark_online(ts: datetime | None = None) -> None:
-        sensor = runtime.get("last_online_sensor")
-        runtime["last_seen"] = ts or datetime.now(timezone.utc)
-        if sensor is not None:
-            sensor.set_online(True)
-            if ts is not None:
-                sensor.update_last_online(ts)
-            else:
-                sensor.update_last_online(runtime["last_seen"])
+        ts = ts or datetime.now(timezone.utc)
+        runtime["last_seen"] = ts
+        last_online_sensor = runtime.get("last_online_sensor")
+        online_sensor = runtime.get("online_sensor")
+        if last_online_sensor is not None:
+            last_online_sensor.update_last_online(ts)
+        if online_sensor is not None:
+            online_sensor.set_online(True)
 
     def _mark_offline() -> None:
-        sensor = runtime.get("last_online_sensor")
-        if sensor is not None:
-            sensor.set_online(False)
+        online_sensor = runtime.get("online_sensor")
+        if online_sensor is not None:
+            online_sensor.set_online(False)
 
     async def _handle_heartbeat(event: Event) -> None:
         """Update online state when the daemon reports in."""

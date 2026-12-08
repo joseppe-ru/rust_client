@@ -13,7 +13,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Setzt die Buttons basierend auf dem Config Entry auf."""
-    config_data = hass.data[DOMAIN][entry.entry_id]
+    config_data = hass.data[DOMAIN][entry.entry_id]["config"]
     tui_ip = config_data[CONF_TUI_IP]
     tui_port = config_data[CONF_TUI_PORT]
 

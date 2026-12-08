@@ -9,7 +9,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Info)
         .init();
-    println!("TUI Client gestartet...");
+    log::info!("TUI frontend started...");
     
 
     run_tui().await;

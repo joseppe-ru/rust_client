@@ -15,7 +15,7 @@ use crate::models::{CliMsg, Dashboard, HaCliMsg, HaCliMsg::DATA, UserMsg};
 
 // helper Function to start HA-Client
 pub async fn run_ha_cli() -> eyre::Result<(), &'static str> {
-    log::info!("TUI App");
+    info!("Starting HA client daemon...");
     let time_start = std::time::Instant::now();
 
     let (com_cli_tx, com_cli_rx) = mpsc::channel::<UserMsg>(10);
