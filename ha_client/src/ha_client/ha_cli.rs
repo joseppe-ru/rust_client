@@ -112,9 +112,35 @@ impl HAClient {
     }
 
 
+    fn ha_base_url() -> String {
+        env::var("HA_URL").unwrap_or_else(|_| "http://10.40.2.101:8123".to_string())
+    }
+
+    async fn send_ha_event(&self, event_type: &str, payload: serde_json::Value) {
+        let url = format!("{}/api/events/{}", Self::ha_base_url().trim_end_matches('/'), event_type);
+        match self.client.post(&url).json(&payload).send().await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    info!("Sent HA event '{}' (status {})", event_type, resp.status());
+                } else {
+                    warn!("HA event '{}' failed with status: {}", event_type, resp.status());
+                }
+            }
+            Err(e) => {
+                warn!("HA event '{}' request failed: {}", event_type, e);
+            }
+        }
+    }
+
     async fn heartbeat(&mut self) -> Option<i16> {
-        // self.print_debug_info("Heartbeat");
-        // info!("Heartbeat");
+        self.send_ha_event(
+            "rust_tui_heartbeat",
+            serde_json::json!({
+                "source": "ha_client_daemon",
+                "status": "online",
+            }),
+        )
+        .await;
         None
     }
 
@@ -175,7 +201,10 @@ impl HAClient {
     async fn handle_incoming(&mut self, msg: UserMsg) {
         info!("from tui over socket received something");
         match msg {
-            UserMsg::TERMINATE => self.stop(),
+            UserMsg::TERMINATE => {
+                self.send_offline_status().await;
+                self.stop();
+            }
             UserMsg::RESET => {
                 let entities = self.get_entities().await;
                 self.to_tui.try_send(entities).unwrap();},
@@ -211,9 +240,24 @@ impl HAClient {
         self.running = false;
     }
 
+    async fn send_offline_status(&self) {
+        self.send_ha_event(
+            "rust_tui_status",
+            serde_json::json!({
+                "source": "ha_client_daemon",
+                "status": "offline",
+                "reason": "shutdown",
+            }),
+        )
+        .await;
+    }
+
     async fn initiate_shutdown(&mut self) {
         // self.print_debug_info("SHUTDOWN eingeleitet");
         warn!("SHUTDOWN eingeleitet");
+
+        let client = self.client.clone();
+        let ha_url = Self::ha_base_url();
 
         // let tx = self.to_tui.clone();
         tokio::spawn(async move {
@@ -245,6 +289,14 @@ impl HAClient {
                 _ = timeout => {
                     // tx.try_send(HaCliMsg::DEBUG("SHUTDOWN NOW".into()));
                     info!("Shutdown Now");
+                    // explicit offline before actual poweroff
+                    let url = format!("{}/api/events/rust_tui_status", ha_url.trim_end_matches('/'));
+                    let payload = serde_json::json!({
+                        "source": "ha_client_daemon",
+                        "status": "offline",
+                        "reason": "poweroff"
+                    });
+                    let _ = client.post(&url).json(&payload).send().await;
                     
                     let result = Command::new("systemctl")
                         .arg("poweroff")

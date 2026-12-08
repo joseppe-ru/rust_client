@@ -13,7 +13,7 @@ pub use self::tui_app::TuiApp;
 pub use self::intercom::InterCom;
 
 pub async fn run_tui() -> eyre::Result<(), &'static str> {
-    println!("warten auf socket...");
+    log::info!("warten auf socket...");
 
     let time_start = std::time::Instant::now();
 
