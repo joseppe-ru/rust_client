@@ -7,6 +7,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use std::process::Command;
 use std::time::Duration;
+use std::env;
 
 use crate::models::{CliMsg, Dashboard, HaCliMsg, HaCliMsg::DATA, UserMsg};
 use crate::ha_client::listener::HaListener;
@@ -128,9 +129,11 @@ impl HAClient {
     }
 
     fn init_client() -> reqwest::Client {
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiIyMjVkN2MwOGUwZjg0N2M5YmU5N2NlZDIwMGNiY2NmZiIsImlhdCI6MTc4MDkxMjU4MCwiZXhwIjoyMDk2MjcyNTgwfQ.gFpjPLHLu3fGk8IMC6FalquItuwTAhlDDaHDpM1DPmQ";
+        let token = env::var("HA_TOKEN").unwrap_or_else(|_| {
+            panic!("HA_TOKEN environment variable not set. Set it with: export HA_TOKEN='your_token_here'");
+        });
         let mut headers = HeaderMap::new();
-        let auth_value: String = String::from("Bearer ") + token;
+        let auth_value: String = String::from("Bearer ") + &token;
         headers.insert(AUTHORIZATION, auth_value.parse().unwrap());
         headers.insert(
             CONTENT_TYPE,
